@@ -1,15 +1,20 @@
 {
-  "name": "whisper-server",
-  "version": "2.0.0",
-  "description": "Anonymous realtime room chat server with proximity matching",
+  "name": "ssst-chatnonym",
+  "version": "1.0.0",
+  "description": "Chat anonim real-time dengan fitur lokasi dan radius",
   "main": "server.js",
-  "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "nodemon server.js"
   },
   "dependencies": {
-    "express": "^4.19.2",
+    "express": "^4.18.2",
     "socket.io": "^4.7.5"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "engines": {
+    "node": ">=16.0.0"
   }
 }

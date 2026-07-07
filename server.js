@@ -5,170 +5,198 @@ const { Server } = require("socket.io");
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: "*" }, // ganti ke domain lu pas production
+  cors: { origin: "*" },
+  maxHttpBufferSize: 2e6
 });
 
-const MAX_LINES = 50;
-const MATCH_RADIUS_METERS = 500;
-const ADJ = ["Diam", "Bisik", "Kabut", "Senja", "Lorong", "Bayang", "Sunyi", "Gelap"];
+// ========== DATA ==========
+const rooms = {};
+const waitingNearby = [];
 
-// --- ROOM CHAT (in-memory, ephemeral) ---
-// rooms.get(code) => { messages: [...], users: Set<socketId> }
-const rooms = new Map();
+// ========== HELPERS ==========
+const INDONESIA_BBOX = {
+  latMin: -11.0,
+  latMax: 6.0,
+  lngMin: 95.0,
+  lngMax: 141.0
+};
 
-// --- PROXIMITY MATCHING ---
-// waitingPool.get(socketId) => { lat, lng, nick, joinedAt }
-const waitingPool = new Map();
-
-function randomNick() {
-  const a = ADJ[Math.floor(Math.random() * ADJ.length)];
-  const n = Math.floor(Math.random() * 900) + 100;
-  return `${a}#${n}`;
+function isInIndonesia(lat, lng) {
+  return lat >= INDONESIA_BBOX.latMin && lat <= INDONESIA_BBOX.latMax &&
+         lng >= INDONESIA_BBOX.lngMin && lng <= INDONESIA_BBOX.lngMax;
 }
 
-function randomRoomCode(len = 6) {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let s = "";
-  for (let i = 0; i < len; i++) s += chars[Math.floor(Math.random() * chars.length)];
-  return s;
-}
-
-function getRoom(code) {
-  if (!rooms.has(code)) {
-    rooms.set(code, { messages: [], users: new Set() });
-  }
-  return rooms.get(code);
-}
-
-// jarak antar 2 koordinat GPS dalam meter (rumus Haversine)
-function distanceMeters(lat1, lon1, lat2, lon2) {
+function getDistance(lat1, lng1, lat2, lng2) {
   const R = 6371000;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) * Math.sin(dLng/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
 }
 
-function findNearbyMatch(socketId, lat, lng) {
-  for (const [otherId, data] of waitingPool.entries()) {
-    if (otherId === socketId) continue;
-    const dist = distanceMeters(lat, lng, data.lat, data.lng);
-    if (dist <= MATCH_RADIUS_METERS) {
-      return { otherId, dist };
+function findMatchForUser(user, nearbyList, radiusMode) {
+  for (let other of nearbyList) {
+    if (other.id === user.id) continue;
+    let match = false;
+    if (radiusMode === 'indonesia') {
+      if (isInIndonesia(user.lat, user.lng) && isInIndonesia(other.lat, other.lng)) match = true;
+    } else if (radiusMode === 'world') {
+      match = true;
+    } else {
+      const dist = getDistance(user.lat, user.lng, other.lat, other.lng);
+      if (dist <= 500) match = true;
     }
+    if (match) return other;
   }
   return null;
 }
 
-app.use(express.static("public"));
-app.get("/health", (_req, res) =>
-  res.json({ ok: true, rooms: rooms.size, waiting: waitingPool.size })
-);
-
+// ========== SOCKET ==========
 io.on("connection", (socket) => {
   let currentRoom = null;
-  let nick = randomNick();
-  socket.emit("your_nick", nick);
+  let myNick = null;
+  let myLat = null;
+  let myLng = null;
 
-  // ---------- Room by code (manual) ----------
-  socket.on("join_room", (code) => {
-    const roomCode = String(code || "").toUpperCase().slice(0, 6);
-    if (!roomCode) return;
-    joinRoomInternal(roomCode);
-  });
+  const adjectives = ["Cahaya", "Malam", "Senja", "Bayu", "Langit", "Gelombang", "Angin", "Bulan", "Bintang", "Remang"];
+  const nouns = ["Singa", "Elang", "Harimau", "Merak", "Kuda", "Naga", "Phoenix", "Badak", "Kancil", "Gajah"];
+  const randomNick = () => {
+    const adj = adjectives[Math.floor(Math.random() * adjectives.length)];
+    const noun = nouns[Math.floor(Math.random() * nouns.length)];
+    return `${adj}${noun}${Math.floor(Math.random() * 100)}`;
+  };
 
-  function joinRoomInternal(roomCode) {
+  socket.on("join_room", (roomCode) => {
     if (currentRoom) {
-      socket.leave(currentRoom);
-      getRoom(currentRoom).users.delete(socket.id);
+      leaveRoom();
     }
     currentRoom = roomCode;
+    if (!rooms[roomCode]) rooms[roomCode] = { users: [], messages: [], ownerId: null };
+    const room = rooms[roomCode];
+    myNick = randomNick();
     socket.join(roomCode);
-    const room = getRoom(roomCode);
-    room.users.add(socket.id);
+    room.users.push({ id: socket.id, nick: myNick, lat: myLat, lng: myLng });
+    if (!room.ownerId) room.ownerId = socket.id;
+    socket.emit("your_nick", myNick);
+    socket.emit("you_are_owner", room.ownerId === socket.id);
+    io.to(roomCode).emit("user_list", { users: room.users.map(u => ({ id: u.id, nick: u.nick })), ownerId: room.ownerId });
+    socket.emit("room_history", room.messages.slice(-50));
+    socket.emit("system_message", `${myNick} masuk room`);
+  });
 
-    socket.emit("room_history", room.messages);
-    socket.to(roomCode).emit("system_message", `${nick} bergabung.`);
-    io.to(roomCode).emit("presence_count", room.users.size);
-  }
-
-  // ---------- Cari orang terdekat (proximity match) ----------
-  socket.on("find_nearby", ({ lat, lng }) => {
-    if (typeof lat !== "number" || typeof lng !== "number") return;
-
-    const match = findNearbyMatch(socket.id, lat, lng);
-
+  socket.on("find_nearby", ({ lat, lng, radiusMode }) => {
+    myLat = lat;
+    myLng = lng;
+    waitingNearby.push({ id: socket.id, nick: myNick || randomNick(), lat, lng });
+    const match = findMatchForUser({ id: socket.id, lat, lng }, waitingNearby, radiusMode);
     if (match) {
-      const { otherId, dist } = match;
-      const otherSocket = io.sockets.sockets.get(otherId);
-      const otherData = waitingPool.get(otherId);
-      waitingPool.delete(otherId);
-      waitingPool.delete(socket.id);
-
-      const roomCode = randomRoomCode();
-
-      // join dua-duanya ke room yang sama
-      joinRoomInternal(roomCode);
-      if (otherSocket) {
-        // trik: panggil fungsi yg sama di scope socket lain gak bisa langsung,
-        // jadi kita replikasi manual di sini
-        otherSocket.join(roomCode);
-        getRoom(roomCode).users.add(otherId);
-        otherSocket.emit("matched", { roomCode, distance: Math.round(dist) });
-        otherSocket.emit("room_history", getRoom(roomCode).messages);
-      }
-
-      socket.emit("matched", { roomCode, distance: Math.round(dist) });
+      const idx1 = waitingNearby.findIndex(u => u.id === socket.id);
+      if (idx1 > -1) waitingNearby.splice(idx1, 1);
+      const idx2 = waitingNearby.findIndex(u => u.id === match.id);
+      if (idx2 > -1) waitingNearby.splice(idx2, 1);
+      const roomCode = generateRoomCode();
+      rooms[roomCode] = { users: [], messages: [], ownerId: null };
+      rooms[roomCode].users.push({ id: socket.id, nick: myNick || randomNick(), lat, lng });
+      rooms[roomCode].users.push({ id: match.id, nick: match.nick, lat: match.lat, lng: match.lng });
+      rooms[roomCode].ownerId = socket.id;
+      socket.join(roomCode);
+      io.sockets.sockets.get(match.id)?.join(roomCode);
+      io.to(roomCode).emit("matched", { roomCode, distance: 0 });
+      io.to(roomCode).emit("system_message", `Kamu dan ${match.nick} cocok!`);
+      io.to(roomCode).emit("user_list", { users: rooms[roomCode].users.map(u => ({ id: u.id, nick: u.nick })), ownerId: rooms[roomCode].ownerId });
     } else {
-      // masuk waiting pool, nunggu ada yg deket
-      waitingPool.set(socket.id, { lat, lng, nick, joinedAt: Date.now() });
       socket.emit("waiting_for_match");
     }
   });
 
   socket.on("cancel_find_nearby", () => {
-    waitingPool.delete(socket.id);
+    const idx = waitingNearby.findIndex(u => u.id === socket.id);
+    if (idx > -1) waitingNearby.splice(idx, 1);
   });
 
-  // ---------- Chat ----------
-  socket.on("send_message", (text) => {
-    if (!currentRoom) return;
-    const clean = String(text || "").trim().slice(0, 500);
-    if (!clean) return;
+  function generateRoomCode() {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let code = letters[Math.floor(Math.random() * 26)];
+    if (Math.random() > 0.5) code += letters[Math.floor(Math.random() * 26)];
+    code += (Math.floor(Math.random() * 99) + 1);
+    return code;
+  }
 
-    const room = getRoom(currentRoom);
-    const message = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      nick,
-      text: clean,
-      ts: Date.now(),
-    };
-    room.messages.push(message);
-    if (room.messages.length > MAX_LINES) {
-      room.messages = room.messages.slice(-MAX_LINES);
+  socket.on("send_message", (payload) => {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    const user = room.users.find(u => u.id === socket.id);
+    if (!user) return;
+    let text, location;
+    if (typeof payload === 'string') {
+      text = payload;
+    } else {
+      text = payload.text;
+      location = payload.location;
     }
-    io.to(currentRoom).emit("new_message", message);
+    const msg = { nick: user.nick, text, type: "text", timestamp: Date.now() };
+    if (location) msg.location = location;
+    room.messages.push(msg);
+    if (room.messages.length > 50) room.messages.shift();
+    io.to(currentRoom).emit("new_message", msg);
   });
+
+  socket.on("send_photo", (dataUrl) => {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    const user = room.users.find(u => u.id === socket.id);
+    if (!user) return;
+    const msg = { nick: user.nick, content: dataUrl, type: "image", timestamp: Date.now() };
+    room.messages.push(msg);
+    if (room.messages.length > 50) room.messages.shift();
+    io.to(currentRoom).emit("new_message", msg);
+  });
+
+  socket.on("send_voice", (dataUrl) => {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    const user = room.users.find(u => u.id === socket.id);
+    if (!user) return;
+    const msg = { nick: user.nick, content: dataUrl, type: "voice", timestamp: Date.now() };
+    room.messages.push(msg);
+    if (room.messages.length > 50) room.messages.shift();
+    io.to(currentRoom).emit("new_message", msg);
+  });
+
+  socket.on("kick_user", (targetId) => {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    if (room.ownerId !== socket.id) return;
+    const target = room.users.find(u => u.id === targetId);
+    if (!target) return;
+    io.to(targetId).emit("you_were_kicked");
+    io.to(currentRoom).emit("system_message", `${target.nick} dikeluarkan dari room.`);
+    room.users = room.users.filter(u => u.id !== targetId);
+    io.to(currentRoom).emit("user_list", { users: room.users.map(u => ({ id: u.id, nick: u.nick })), ownerId: room.ownerId });
+    io.sockets.sockets.get(targetId)?.leave(currentRoom);
+  });
+
+  function leaveRoom() {
+    if (!currentRoom || !rooms[currentRoom]) return;
+    const room = rooms[currentRoom];
+    const user = room.users.find(u => u.id === socket.id);
+    if (user) {
+      io.to(currentRoom).emit("system_message", `${user.nick} meninggalkan room.`);
+      room.users = room.users.filter(u => u.id !== socket.id);
+      io.to(currentRoom).emit("user_list", { users: room.users.map(u => ({ id: u.id, nick: u.nick })), ownerId: room.ownerId });
+      socket.leave(currentRoom);
+    }
+    if (room.users.length === 0) delete rooms[currentRoom];
+    currentRoom = null;
+    myNick = null;
+  }
 
   socket.on("disconnect", () => {
-    waitingPool.delete(socket.id);
-    if (currentRoom) {
-      const room = getRoom(currentRoom);
-      room.users.delete(socket.id);
-      socket.to(currentRoom).emit("system_message", `${nick} keluar.`);
-      io.to(currentRoom).emit("presence_count", room.users.size);
-      if (room.users.size === 0) {
-        rooms.delete(currentRoom);
-      }
-    }
+    const idx = waitingNearby.findIndex(u => u.id === socket.id);
+    if (idx > -1) waitingNearby.splice(idx, 1);
+    leaveRoom();
   });
 });
 
-const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log(`whisper-server jalan di http://localhost:${PORT}`);
-});
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
